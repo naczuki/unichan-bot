@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -59,7 +60,17 @@ func decodeNsec(nsec string) string {
 	return skHex
 }
 
+// relayPool は購読・投稿・プロフィール取得で共有するリレー接続プール。
+// 投稿のたびに新規接続せず、EnsureRelay で既存の接続を使い回す。
+var relayPool *nostr.SimplePool
+
+// publishTimeout は1回の投稿（全リレー分）にかける上限時間。
+// 応答の遅いリレーがあっても、ここで打ち切って次の処理に進む。
+const publishTimeout = 15 * time.Second
+
 func publishEvent(ctx context.Context, ev nostr.Event) bool {
+	ctx, cancel := context.WithTimeout(ctx, publishTimeout)
+	defer cancel()
 	var wg sync.WaitGroup
 	var successCount int32
 	for _, url := range postRelays {
@@ -67,12 +78,11 @@ func publishEvent(ctx context.Context, ev nostr.Event) bool {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			relay, err := nostr.RelayConnect(ctx, url)
+			relay, err := relayPool.EnsureRelay(url)
 			if err != nil {
 				log.Printf("❌ Connect failed (%s): %v", url, err)
 				return
 			}
-			defer relay.Close()
 			if err := relay.Publish(ctx, ev); err != nil {
 				log.Printf("❌ Publish failed (%s): %v", url, err)
 				return
@@ -111,7 +121,7 @@ func urlTags(content string) nostr.Tags {
 // （name や picture を消さないため）。取得できなかったときは上書きで既存
 // プロフィールを失わないよう、何もしない。
 func ensureBotFlag(ctx context.Context, skHex, pubkey string) {
-	current := fetchProfile(ctx, pubkey)
+	current := fetchProfile(ctx, pubkey, 15*time.Second)
 	if current == nil {
 		log.Printf("⚠️ kind:0 を取得できなかったので bot フラグの設定を見送り")
 		return
@@ -148,43 +158,23 @@ func ensureBotFlag(ctx context.Context, skHex, pubkey string) {
 
 // fetchProfile は subRelays から kind:0 を取得する。リレーごとに古い版が
 // 残っていることがあるため、取得できた中で created_at が最新のものを返す。
-func fetchProfile(ctx context.Context, pubkey string) *nostr.Event {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+// 接続は relayPool のものを使い回す。
+func fetchProfile(ctx context.Context, pubkey string, timeout time.Duration) *nostr.Event {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	filter := nostr.Filter{
 		Kinds:   []int{nostr.KindProfileMetadata},
 		Authors: []string{pubkey},
 		Limit:   1,
 	}
-	var mu sync.Mutex
 	var latest *nostr.Event
-	var wg sync.WaitGroup
-	for _, url := range subRelays {
-		url := url
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			relay, err := nostr.RelayConnect(ctx, url)
-			if err != nil {
-				log.Printf("⚠️ kind:0 取得の接続に失敗 (%s): %v", url, err)
-				return
-			}
-			defer relay.Close()
-			events, err := relay.QuerySync(ctx, filter)
-			if err != nil {
-				log.Printf("⚠️ kind:0 の取得に失敗 (%s): %v", url, err)
-				return
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			for _, e := range events {
-				if latest == nil || e.CreatedAt > latest.CreatedAt {
-					latest = e
-				}
-			}
-		}()
+	// SubManyEose は urls を書き換えるのでコピーを渡す
+	urls := append([]string(nil), subRelays...)
+	for ie := range relayPool.SubManyEose(ctx, urls, nostr.Filters{filter}) {
+		if latest == nil || ie.Event.CreatedAt > latest.CreatedAt {
+			latest = ie.Event
+		}
 	}
-	wg.Wait()
 	return latest
 }
 
@@ -584,12 +574,17 @@ func (d *DB) claim(key string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if _, delErr := d.db.Exec(`DELETE FROM webhook_logs WHERE id NOT IN (SELECT id FROM webhook_logs ORDER BY id DESC LIMIT 300)`); delErr != nil {
-		log.Printf("⚠️ webhook_logs cleanup failed: %v", delErr)
-	}
 	n, err := res.RowsAffected()
 	if err != nil {
 		return false, err
+	}
+	if n > 0 {
+		// 新規登録したときだけ古い履歴を掃除する。incidents.json は直近50件程度を
+		// 返すので、それより十分多い件数を残して「一覧に残っている古いインシデントの
+		// 履歴が消えて再投稿される」ことを防ぐ。
+		if _, delErr := d.db.Exec(`DELETE FROM webhook_logs WHERE id NOT IN (SELECT id FROM webhook_logs ORDER BY id DESC LIMIT 2000)`); delErr != nil {
+			log.Printf("⚠️ webhook_logs cleanup failed: %v", delErr)
+		}
 	}
 	return n > 0, nil
 }
@@ -605,7 +600,143 @@ func (d *DB) unclaim(key string) error {
 
 // ── メンション購読 ─────────────────────────────────────
 
+const (
+	mentionQueueSize  = 32               // 返信待ちキューの長さ（溢れた分は捨てる）
+	mentionWorkers    = 2                // 返信処理の同時実行数
+	mentionMaxAge     = 10 * time.Minute // これより古いメンションには反応しない
+	seenTTL           = 30 * time.Minute // イベントIDの重複排除を覚えておく時間
+	replyWindow       = 10 * time.Minute // 返信頻度制限の窓
+	replyPerAuthor    = 3                // 1人あたり replyWindow 内に返す上限
+	replyGlobal       = 30               // 全体で replyWindow 内に返す上限
+	botCacheTTL       = 6 * time.Hour    // 相手の kind:0（bot判定）のキャッシュ
+	botCacheMissTTL   = 30 * time.Minute // kind:0 が取れなかったときのキャッシュ
+	botProfileTimeout = 5 * time.Second
+)
+
+// mentionGuard はメンション返信の重複排除・頻度制限・bot判定をまとめて持つ。
+// 複数リレーから同じメンションが届いても1回だけ返信し、bot同士の返信ループや
+// 連投で大量に投稿しないようにする。
+type mentionGuard struct {
+	mu       sync.Mutex
+	seen     map[string]time.Time
+	replies  map[string][]time.Time // author -> 返信した時刻
+	all      []time.Time
+	botCache map[string]botCacheEntry
+}
+
+type botCacheEntry struct {
+	isBot   bool
+	expires time.Time
+}
+
+func newMentionGuard() *mentionGuard {
+	return &mentionGuard{
+		seen:     map[string]time.Time{},
+		replies:  map[string][]time.Time{},
+		botCache: map[string]botCacheEntry{},
+	}
+}
+
+// firstSeen はイベントIDを記録し、初めて見たものなら true を返す。
+func (g *mentionGuard) firstSeen(id string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := time.Now()
+	if _, ok := g.seen[id]; ok {
+		return false
+	}
+	g.seen[id] = now
+	if len(g.seen) > 1000 {
+		for k, t := range g.seen {
+			if now.Sub(t) > seenTTL {
+				delete(g.seen, k)
+			}
+		}
+	}
+	return true
+}
+
+func recent(ts []time.Time, now time.Time) []time.Time {
+	out := ts[:0]
+	for _, t := range ts {
+		if now.Sub(t) < replyWindow {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// allowReply は頻度制限内なら返信枠を1つ確保して true を返す。
+func (g *mentionGuard) allowReply(author string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := time.Now()
+	g.all = recent(g.all, now)
+	for a, ts := range g.replies {
+		if ts = recent(ts, now); len(ts) == 0 {
+			delete(g.replies, a)
+		} else {
+			g.replies[a] = ts
+		}
+	}
+	if len(g.all) >= replyGlobal || len(g.replies[author]) >= replyPerAuthor {
+		return false
+	}
+	g.all = append(g.all, now)
+	g.replies[author] = append(g.replies[author], now)
+	return true
+}
+
+// isBot は相手の kind:0 に NIP-24 の "bot": true が立っているかを返す。
+// 結果はキャッシュし、同じ相手について何度もリレーに問い合わせない。
+func (g *mentionGuard) isBot(ctx context.Context, pubkey string) bool {
+	g.mu.Lock()
+	if e, ok := g.botCache[pubkey]; ok && time.Now().Before(e.expires) {
+		g.mu.Unlock()
+		return e.isBot
+	}
+	g.mu.Unlock()
+
+	isBot := false
+	ttl := botCacheMissTTL
+	if prof := fetchProfile(ctx, pubkey, botProfileTimeout); prof != nil {
+		ttl = botCacheTTL
+		var m map[string]any
+		if json.Unmarshal([]byte(prof.Content), &m) == nil {
+			isBot, _ = m["bot"].(bool)
+		}
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := time.Now()
+	for k, e := range g.botCache {
+		if now.After(e.expires) {
+			delete(g.botCache, k)
+		}
+	}
+	g.botCache[pubkey] = botCacheEntry{isBot: isBot, expires: now.Add(ttl)}
+	return isBot
+}
+
 func subscribeMentions(ctx context.Context, skHex string, myPubkey string) {
+	guard := newMentionGuard()
+
+	// 返信は固定数のワーカーで処理する（受信1件ごとに goroutine を作らない）。
+	queue := make(chan *nostr.Event, mentionQueueSize)
+	for i := 0; i < mentionWorkers; i++ {
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case ev := <-queue:
+					replyToMention(ctx, guard, skHex, ev)
+				}
+			}
+		}()
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -614,10 +745,9 @@ func subscribeMentions(ctx context.Context, skHex string, myPubkey string) {
 		}
 
 		log.Printf("📡 Subscribing to mentions via SimplePool...")
-		// 接続ごとに子コンテキストを作り、再接続前に cancel して
-		// このpoolが張ったリレー接続を確実に閉じる（張りっぱなしのリーク防止）。
+		// 購読ごとに子コンテキストを作り、再購読前に cancel して古い購読を閉じる。
+		// リレー接続自体は relayPool で投稿と共有し、使い回す。
 		subCtx, cancel := context.WithCancel(ctx)
-		pool := nostr.NewSimplePool(subCtx)
 		since := nostr.Timestamp(time.Now().Unix())
 		filters := []nostr.Filter{{
 			Kinds: []int{nostr.KindTextNote},
@@ -625,44 +755,76 @@ func subscribeMentions(ctx context.Context, skHex string, myPubkey string) {
 			Since: &since,
 		}}
 
-		events := pool.SubMany(subCtx, subRelays, filters)
+		// SubMany は urls を書き換えるのでコピーを渡す
+		urls := append([]string(nil), subRelays...)
+		events := relayPool.SubMany(subCtx, urls, filters)
 		log.Printf("📡 Subscribed to mentions for %s", myPubkey)
 
 		for ie := range events {
 			ev := ie.Event
+			if ev.PubKey == myPubkey {
+				continue // 自分の投稿には反応しない（返信ループ防止）
+			}
+			if !guard.firstSeen(ev.ID) {
+				continue // 別リレーから届いた同じイベント
+			}
+			if time.Since(ev.CreatedAt.Time()) > mentionMaxAge {
+				log.Printf("⏭️ 古いメンションなので無視: %s", ev.ID)
+				continue
+			}
 			log.Printf("📨 Mention from %s: %s", ev.PubKey, ev.Content)
-			lower := strings.ToLower(ev.Content)
-			go func(ev *nostr.Event, lower string) {
-				var msg string
-				if strings.Contains(lower, "ステータス") || strings.Contains(lower, "status") {
-					msg = buildStatusMessage()
-				} else {
-					cries := []string{"うにー！", "うににー！", "うにちゃんだよ！", "うにゅ！", "うにゅう！", "うにぃ！", "うにうに！", "よんだ？", "はーい！", "とげとげ〜！", "だいすき〜！", "監視中！👀", "https://youtu.be/Chb0xKDTPQA"}
-					msg = cries[time.Now().UnixNano()%int64(len(cries))]
-				}
-				tags := nostr.Tags{
-					{"e", ev.ID, "", "reply"},
-					{"p", ev.PubKey},
-				}
-				tags = append(tags, urlTags(msg)...)
-				reply := nostr.Event{
-					Kind:      nostr.KindTextNote,
-					CreatedAt: nostr.Timestamp(time.Now().Unix()),
-					Tags:      tags,
-					Content:   msg,
-				}
-				if err := reply.Sign(skHex); err != nil {
-					log.Printf("❌ Sign failed: %v", err)
-					return
-				}
-				publishEvent(ctx, reply)
-			}(ev, lower)
+			select {
+			case queue <- ev:
+			default:
+				log.Printf("⚠️ 返信キューが満杯なのでメンションを破棄: %s", ev.ID)
+			}
 		}
 
-		cancel() // このpoolのリレー接続を閉じてから張り直す
+		cancel()
 		log.Printf("⚠️ SubMany ended, reconnecting in 5s")
-		time.Sleep(5 * time.Second)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
 	}
+}
+
+// replyToMention は1件のメンションに返信する。bot アカウントや頻度制限を
+// 超えた相手には返信しない。
+func replyToMention(ctx context.Context, guard *mentionGuard, skHex string, ev *nostr.Event) {
+	if guard.isBot(ctx, ev.PubKey) {
+		log.Printf("🤖 bot からのメンションなので返信しない: %s", ev.PubKey)
+		return
+	}
+	if !guard.allowReply(ev.PubKey) {
+		log.Printf("⏳ 返信の頻度制限に達したので返信しない: %s", ev.PubKey)
+		return
+	}
+	lower := strings.ToLower(ev.Content)
+	var msg string
+	if strings.Contains(lower, "ステータス") || strings.Contains(lower, "status") {
+		msg = buildStatusMessage()
+	} else {
+		cries := []string{"うにー！", "うににー！", "うにちゃんだよ！", "うにゅ！", "うにゅう！", "うにぃ！", "うにうに！", "よんだ？", "はーい！", "とげとげ〜！", "だいすき〜！", "監視中！👀", "https://youtu.be/Chb0xKDTPQA"}
+		msg = cries[time.Now().UnixNano()%int64(len(cries))]
+	}
+	tags := nostr.Tags{
+		{"e", ev.ID, "", "reply"},
+		{"p", ev.PubKey},
+	}
+	tags = append(tags, urlTags(msg)...)
+	reply := nostr.Event{
+		Kind:      nostr.KindTextNote,
+		CreatedAt: nostr.Timestamp(time.Now().Unix()),
+		Tags:      tags,
+		Content:   msg,
+	}
+	if err := reply.Sign(skHex); err != nil {
+		log.Printf("❌ Sign failed: %v", err)
+		return
+	}
+	publishEvent(ctx, reply)
 }
 
 // ── Webhook HTTPサーバー ───────────────────────────────
@@ -676,7 +838,38 @@ type WebhookPayload struct {
 	} `json:"page"`
 }
 
-func webhookHandler(ctx context.Context, db *DB, skHex string) http.HandlerFunc {
+const (
+	webhookMaxBody     = 1 << 20 // 1MB。Statuspage のペイロードは数KB程度
+	webhookConcurrency = 4       // webhook の同時処理数
+)
+
+// webhookAuthorized は WEBHOOK_SECRET と照合する。Statuspage の webhook には
+// 署名がないため、購読URLにシークレットを含めて送信元を確認する。
+// 受け付ける形：パス /<secret>、クエリ ?token=<secret>、ヘッダ X-Webhook-Token。
+// secret が空のときは従来どおり認証なしで受け付ける。
+func webhookAuthorized(r *http.Request, secret string) bool {
+	if secret == "" {
+		return true
+	}
+	candidates := []string{
+		strings.Trim(r.URL.Path, "/"),
+		r.URL.Query().Get("token"),
+		r.Header.Get("X-Webhook-Token"),
+	}
+	for _, c := range candidates {
+		if c != "" && subtle.ConstantTimeCompare([]byte(c), []byte(secret)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func webhookHandler(ctx context.Context, db *DB, skHex, secret string) http.HandlerFunc {
+	sem := make(chan struct{}, webhookConcurrency)
+	// page（全体ステータス）webhook の重複排除。直前に投稿した内容と同じなら投稿しない。
+	var pageMu sync.Mutex
+	lastPage := ""
+
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusOK)
@@ -684,9 +877,23 @@ func webhookHandler(ctx context.Context, db *DB, skHex string) http.HandlerFunc 
 			return
 		}
 
-		body, err := io.ReadAll(r.Body)
+		if !webhookAuthorized(r, secret) {
+			log.Printf("🚫 webhook を拒否（シークレット不一致）: %s", r.RemoteAddr)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		default:
+			http.Error(w, "busy", http.StatusServiceUnavailable)
+			return
+		}
+
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, webhookMaxBody))
 		if err != nil {
-			http.Error(w, "read error", http.StatusInternalServerError)
+			http.Error(w, "read error", http.StatusRequestEntityTooLarge)
 			return
 		}
 
@@ -725,6 +932,14 @@ func webhookHandler(ctx context.Context, db *DB, skHex string) http.HandlerFunc 
 				lines = append(lines, "", fmt.Sprintf("💬 %s", payload.Page.StatusDescription))
 			}
 			content := strings.Join(lines, "\n")
+
+			pageMu.Lock()
+			defer pageMu.Unlock()
+			if content == lastPage {
+				fmt.Fprint(w, "Ignored (duplicate)")
+				return
+			}
+
 			ev := nostr.Event{
 				Kind:      nostr.KindTextNote,
 				CreatedAt: nostr.Timestamp(time.Now().Unix()),
@@ -737,6 +952,7 @@ func webhookHandler(ctx context.Context, db *DB, skHex string) http.HandlerFunc 
 				return
 			}
 			if publishEvent(ctx, ev) {
+				lastPage = content
 				fmt.Fprint(w, "Posted!")
 			} else {
 				log.Printf("⚠️ All relays failed for webhook")
@@ -805,6 +1021,8 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
+	relayPool = nostr.NewSimplePool(ctx)
+
 	// kind:0 の bot フラグ（NIP-24）を確認し、未設定なら立てる
 	go ensureBotFlag(ctx, skHex, pubkey)
 
@@ -817,8 +1035,19 @@ func main() {
 	if port == "" {
 		port = "8080"
 	}
-	http.HandleFunc("/", webhookHandler(ctx, db, skHex))
-	srv := &http.Server{Addr: ":" + port}
+	webhookSecret := strings.TrimSpace(os.Getenv("WEBHOOK_SECRET"))
+	if webhookSecret == "" {
+		log.Printf("⚠️ WEBHOOK_SECRET が未設定なので webhook を認証なしで受け付けている（fly secrets set WEBHOOK_SECRET=... で有効化）")
+	}
+	http.HandleFunc("/", webhookHandler(ctx, db, skHex, webhookSecret))
+	srv := &http.Server{
+		Addr:              ":" + port,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
 
 	go func() {
 		log.Printf("HTTP server listening on :%s", port)
